@@ -51,13 +51,6 @@ class KPT_CSV_User_Importer {
             [ $this, 'render_manage_page' ]
         );
         add_users_page(
-            'UM Photo Diagnostics',
-            'UM Photo Diagnostics',
-            'manage_options',
-            self::MENU_SLUG . '-diag',
-            [ $this, 'render_diag_page' ]
-        );
-        add_users_page(
             'Import Profile Photos',
             'Import Profile Photos',
             'manage_options',
@@ -1888,13 +1881,8 @@ class KPT_CSV_User_Importer {
 
             // Set meta — delete first to avoid duplicate rows, then insert clean
             delete_user_meta( $user_id, 'profile_photo' );
+            delete_user_meta( $user_id, 'synced_profile_photo' );
             add_user_meta( $user_id, 'profile_photo', $filename, true );
-            update_user_meta( $user_id, 'synced_profile_photo', $filename );
-            $wpdb->replace(
-                $wpdb->prefix . 'um_metadata',
-                [ 'user_id' => $user_id, 'meta_key' => 'profile_photo', 'meta_value' => $filename ],
-                [ '%d', '%s', '%s' ]
-            );
 
             // Force UM to reload this user's data on next request
             wp_cache_delete( $user_id, 'user_meta' );
@@ -1941,174 +1929,6 @@ class KPT_CSV_User_Importer {
         }
 
         return $defaults;
-    }
-
-    // =========================================================================
-    // UM Photo Diagnostics page
-    // =========================================================================
-
-    public function render_diag_page(): void {
-        if ( ! current_user_can( 'manage_options' ) ) {
-            wp_die( 'Insufficient permissions.' );
-        }
-
-        global $wpdb;
-
-        $user_id = absint( $_GET['diag_user'] ?? 0 );
-        ?>
-        <div class="wrap">
-            <h1>UM Photo Diagnostics</h1>
-            <p>
-                <a href="<?php echo esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG . '-photos' ) ); ?>" class="button">
-                    &larr; Photo Importer
-                </a>
-            </p>
-
-            <form method="get" style="margin:1.5em 0">
-                <input type="hidden" name="page" value="<?php echo self::MENU_SLUG . '-diag'; ?>">
-                <label><strong>User ID:</strong>
-                    <input type="number" name="diag_user" value="<?php echo $user_id; ?>" style="width:100px;margin:0 8px">
-                </label>
-                <button type="submit" class="button">Run Diagnostics</button>
-            </form>
-
-            <?php if ( $user_id > 0 ) { ?>
-<?php
-                $user = get_user_by( 'ID', $user_id );
-                if ( ! $user ) {
-                    echo '<div class="notice notice-error"><p>User ID ' . $user_id . ' not found.</p></div>';
-                } else {
-
-                // ── 1. Raw meta values ────────────────────────────────────────
-                $profile_photo_meta = get_user_meta( $user_id, 'profile_photo', true );
-                $account_status     = get_user_meta( $user_id, 'account_status', true );
-                $generated_email    = get_user_meta( $user_id, '_generated_email', true );
-
-                // ── 2. UM upload paths ────────────────────────────────────────
-                $upload_info     = wp_upload_dir();
-                $um_base_dir     = trailingslashit( $upload_info['basedir'] ) . 'ultimatemember/';
-                $um_base_url     = trailingslashit( $upload_info['baseurl'] ) . 'ultimatemember/';
-                $user_dir        = $um_base_dir . $user_id . '/';
-
-                // UM's own base dir if available
-                $um_computed_dir = 'UM() not available';
-                if ( function_exists( 'UM' ) && isset( UM()->uploader()->upload_basedir ) ) {
-                    $um_computed_dir = UM()->uploader()->upload_basedir;
-                }
-
-                // ── 3. File checks ────────────────────────────────────────────
-                $dir_exists   = is_dir( $user_dir );
-                $files_found  = [];
-                if ( $dir_exists ) {
-                    $files_found = array_values( array_diff( scandir( $user_dir ), [ '.', '..' ] ) );
-                }
-
-                // ── 4. Check each expected file ───────────────────────────────
-                $ext = $profile_photo_meta ? pathinfo( $profile_photo_meta, PATHINFO_EXTENSION ) : '?';
-                $expected_files = [
-                    "profile_photo.{$ext}",
-                    "profile_photo-40x40.{$ext}",
-                    "profile_photo-80x80.{$ext}",
-                    "profile_photo-190x190.{$ext}",
-                ];
-
-                // ── 5. UM avatar URI if UM is available ───────────────────────
-                $um_avatar_uri = 'UM() not available';
-                if ( function_exists( 'um_fetch_user' ) && function_exists( 'um_get_avatar_uri' ) && function_exists( 'um_profile' ) ) {
-                    if ( function_exists( 'UM' ) && ! did_action( 'um_init' ) ) {
-                        do_action( 'um_init' );
-                    }
-                    um_fetch_user( $user_id );
-                    $um_avatar_uri = um_get_avatar_uri( um_profile( 'profile_photo' ), 96 );
-                    if ( empty( $um_avatar_uri ) ) {
-                        $um_avatar_uri = '<em style="color:#c62828">EMPTY — UM returned no URI</em>';
-                    }
-                }
-
-                // ── 6. WP get_avatar ─────────────────────────────────────────
-                $wp_avatar = get_avatar( $user_id, 96 );
-
-                ?>
-                <h2 style="margin-top:0">User <?php echo $user_id; ?> — <?php echo esc_html( $user->display_name ); ?></h2>
-
-                <h3>1. User meta</h3>
-                <table class="widefat" style="max-width:700px;margin-bottom:1.5em">
-                    <tbody>
-                        <tr><th>profile_photo</th><td><code><?php echo esc_html( $profile_photo_meta ?: '(empty)' ); ?></code></td></tr>
-                        <tr><th>account_status</th><td><code><?php echo esc_html( $account_status ?: '(empty)' ); ?></code></td></tr>
-                        <tr><th>_generated_email</th><td><code><?php echo esc_html( $generated_email !== '' ? $generated_email : '(empty)' ); ?></code></td></tr>
-                    </tbody>
-                </table>
-
-                <h3>2. Upload paths</h3>
-                <table class="widefat" style="max-width:700px;margin-bottom:1.5em">
-                    <tbody>
-                        <tr><th>wp_upload_dir basedir</th><td><code><?php echo esc_html( $upload_info['basedir'] ); ?></code></td></tr>
-                        <tr><th>UM base dir (wp_upload_dir)</th><td><code><?php echo esc_html( $um_base_dir ); ?></code></td></tr>
-                        <tr><th>UM base dir (UM internal)</th><td><code><?php echo esc_html( $um_computed_dir ); ?></code></td></tr>
-                        <tr><th style="<?php echo $um_base_dir !== $um_computed_dir ? 'background:#fff3cd' : ''; ?>">
-                            Paths match?</th>
-                            <td><?php echo ( $um_base_dir === $um_computed_dir ) ? '✓ Yes' : '<strong style="color:#c62828">NO — MISMATCH!</strong>'; ?></td></tr>
-                        <tr><th>User directory</th><td><code><?php echo esc_html( $user_dir ); ?></code></td></tr>
-                        <tr><th>Directory exists?</th><td><?php echo $dir_exists ? '✓ Yes' : '<strong style="color:#c62828">NO</strong>'; ?></td></tr>
-                    </tbody>
-                </table>
-
-                <h3>3. Files on disk</h3>
-                <table class="widefat" style="max-width:700px;margin-bottom:1.5em">
-                    <thead><tr><th>Filename</th><th>Expected?</th><th>Exists?</th><th>Size</th></tr></thead>
-                    <tbody>
-                    <?php if ( empty( $files_found ) ) : ?>
-                        <tr><td colspan="4" style="color:#888"><em>No files found in directory</em></td></tr>
-                    <?php else :
-                        foreach ( $files_found as $f ) :
-                            $full_path = $user_dir . $f;
-                            $is_expected = in_array( $f, $expected_files, true );
-                            $fsize = file_exists( $full_path ) ? filesize( $full_path ) : 0;
-                        ?>
-                        <tr>
-                            <td><code><?php echo esc_html( $f ); ?></code></td>
-                            <td><?php echo $is_expected ? '✓' : '—'; ?></td>
-                            <td>✓</td>
-                            <td><?php echo number_format( $fsize ); ?> bytes</td>
-                        </tr>
-                        <?php endforeach; endif; ?>
-
-                    <?php foreach ( $expected_files as $ef ) :
-                        if ( ! in_array( $ef, $files_found, true ) ) : ?>
-                        <tr style="background:#fff3cd">
-                            <td><code><?php echo esc_html( $ef ); ?></code></td>
-                            <td>✓ (expected)</td>
-                            <td style="color:#c62828"><strong>MISSING</strong></td>
-                            <td>—</td>
-                        </tr>
-                        <?php endif; endforeach; ?>
-                    </tbody>
-                </table>
-
-                <h3>4. UM avatar URI (size 96)</h3>
-                <table class="widefat" style="max-width:700px;margin-bottom:1.5em">
-                    <tbody>
-                        <tr><th>um_profile('profile_photo')</th><td><code><?php
-                            if ( function_exists( 'um_fetch_user' ) ) {
-                                um_fetch_user( $user_id );
-                                echo esc_html( um_profile( 'profile_photo' ) ?: '(empty)' );
-                            } else {
-                                echo 'UM functions not available';
-                            }
-                        ?></code></td></tr>
-                        <tr><th>um_get_avatar_uri result</th><td><?php echo wp_kses_post( $um_avatar_uri ); ?></td></tr>
-                    </tbody>
-                </table>
-
-                <h3>5. Rendered avatar</h3>
-                <p><?php echo $wp_avatar; ?></p>
-                <p style="font-size:12px;color:#888">If this shows the default grey avatar, UM is not finding the photo. If it shows the actual photo, the issue is elsewhere.</p>
-
-            <?php } ?>
-            <?php } ?>
-        </div>
-        <?php
     }
 
     private function expired_notice(): void {
