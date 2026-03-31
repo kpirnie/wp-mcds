@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name:  KPT CSV User Importer
- * Description:  Generic CSV to WordPress user importer with column mapping and Ultimate Member support.
- * Version:      1.2.0
+ * Description:  Generic CSV to WordPress user importer with column mapping and profile photo import.
+ * Version:      2.0.0
  * Author:       Kevin Pirnie
  * License:      GPL-2.0+
  */
@@ -22,12 +22,13 @@ class KPT_CSV_User_Importer {
     const BATCH_SIZE     = 25;
 
     public function __construct() {
-        add_action( 'admin_menu',          [ $this, 'add_menu' ] );
-        add_action( 'admin_post_kpt_csv_upload', [ $this, 'handle_upload' ] );
-        add_action( 'admin_post_kpt_csv_import',   [ $this, 'handle_import' ] );
-        add_action( 'admin_post_kpt_csv_preview',      [ $this, 'handle_preview' ] );
-        add_action( 'wp_ajax_kpt_csv_batch',        [ $this, 'handle_batch' ] );
-        add_action( 'wp_ajax_kpt_bulk_delete',        [ $this, 'handle_bulk_delete' ] );
+        add_action( 'admin_menu',                    [ $this, 'add_menu' ] );
+        add_action( 'admin_post_kpt_csv_upload',     [ $this, 'handle_upload' ] );
+        add_action( 'admin_post_kpt_csv_import',     [ $this, 'handle_import' ] );
+        add_action( 'admin_post_kpt_csv_preview',    [ $this, 'handle_preview' ] );
+        add_action( 'wp_ajax_kpt_csv_batch',         [ $this, 'handle_batch' ] );
+        add_action( 'wp_ajax_kpt_bulk_delete',       [ $this, 'handle_bulk_delete' ] );
+        add_action( 'wp_ajax_kpt_photo_import_batch', [ $this, 'handle_photo_batch' ] );
     }
 
     // -------------------------------------------------------------------------
@@ -49,6 +50,13 @@ class KPT_CSV_User_Importer {
             self::MENU_SLUG . '-manage',
             [ $this, 'render_manage_page' ]
         );
+        add_users_page(
+            'Import Profile Photos',
+            'Import Profile Photos',
+            'manage_options',
+            self::MENU_SLUG . '-photos',
+            [ $this, 'render_photos_page' ]
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -60,12 +68,11 @@ class KPT_CSV_User_Importer {
             wp_die( 'Insufficient permissions.' );
         }
 
-        $step  = isset( $_GET['step'] )  ? absint( $_GET['step'] )           : 1;
-        $token = isset( $_GET['token'] ) ? sanitize_key( $_GET['token'] )    : '';
+        $step  = isset( $_GET['step'] )  ? absint( $_GET['step'] )        : 1;
+        $token = isset( $_GET['token'] ) ? sanitize_key( $_GET['token'] ) : '';
 
         echo '<div class="wrap"><h1>CSV User Importer</h1>';
 
-        // Step breadcrumb
         $steps = [ 1 => 'Upload', 2 => 'Map Fields', 3 => 'Preview', 4 => 'Import', 5 => 'Results' ];
         echo '<p style="color:#888">';
         foreach ( $steps as $n => $label ) {
@@ -166,10 +173,10 @@ class KPT_CSV_User_Importer {
             return;
         }
 
-        $headers        = $data['headers'];
-        $sample_rows    = array_slice( $data['rows'], 0, 3 );
-        $existing_keys  = $this->get_existing_meta_keys();
-        $core_fields    = $this->get_core_fields();
+        $headers       = $data['headers'];
+        $sample_rows   = array_slice( $data['rows'], 0, 3 );
+        $existing_keys = $this->get_existing_meta_keys();
+        $core_fields   = $this->get_core_fields();
         ?>
         <p>
             Map each CSV column to a WordPress user field or user meta key.<br>
@@ -256,8 +263,7 @@ class KPT_CSV_User_Importer {
             </table>
 
             <p class="description" style="margin-top:1em;max-width:1000px">
-                <strong>Required:</strong> at least <code>user_email</code> must be mapped.<br>
-                <strong>Ultimate Member:</strong> <code>account_status</code> is automatically set to <code>approved</code> for every imported user unless you map it explicitly in your CSV.
+                <strong>Required:</strong> at least <code>user_email</code> must be mapped.
             </p>
 
             <p>
@@ -286,7 +292,202 @@ class KPT_CSV_User_Importer {
     }
 
     // -------------------------------------------------------------------------
-    // Step 3 — Results
+    // Step 3 — Preview
+    // -------------------------------------------------------------------------
+
+    private function render_step_preview( string $token ): void {
+        $csv_data = get_transient( self::DATA_TRANSIENT . $token );
+        $mapping  = get_transient( self::MAPPING_KEY   . $token );
+
+        if ( ! $csv_data || ! $mapping ) {
+            $this->expired_notice();
+            return;
+        }
+
+        $headers   = $csv_data['headers'];
+        $all_rows  = $csv_data['rows'];
+        $preview   = array_slice( $all_rows, 0, 20 );
+        $total     = count( $all_rows );
+
+        $core_fields = $this->get_core_fields();
+        $col_labels  = [];
+        foreach ( $mapping as $idx => $map ) {
+            if ( $map['target'] === 'core' ) {
+                $col_labels[ $idx ] = ( $core_fields[ $map['key'] ] ?? $map['key'] ) . ' [core]';
+            } else {
+                $col_labels[ $idx ] = $map['key'] . ' [meta]';
+            }
+        }
+        ?>
+        <p>
+            Showing the first <?php echo min( 20, $total ); ?> of <strong><?php echo $total; ?></strong> rows
+            as they will be imported based on your mapping.<br>
+            Columns set to <em>Skip</em> are hidden.
+        </p>
+
+        <div style="overflow-x:auto;max-width:100%">
+        <table class="widefat striped" style="font-size:12px">
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <?php foreach ( $col_labels as $idx => $label ) : ?>
+                        <th title="CSV: <?php echo esc_attr( $headers[ $idx ] ); ?>">
+                            <?php echo esc_html( $label ); ?>
+                        </th>
+                    <?php endforeach; ?>
+                </tr>
+            </thead>
+            <tbody>
+            <?php foreach ( $preview as $r => $row ) : ?>
+                <tr>
+                    <td style="color:#888"><?php echo $r + 1; ?></td>
+                    <?php foreach ( $col_labels as $idx => $label ) :
+                        $val   = trim( $row[ $idx ] ?? '' );
+                        $empty = ( $val === '' );
+                        ?>
+                        <td style="<?php echo $empty ? 'color:#bbb' : ''; ?>">
+                            <?php echo $empty ? '<em>empty</em>' : esc_html( mb_strimwidth( $val, 0, 60, '…' ) ); ?>
+                        </td>
+                    <?php endforeach; ?>
+                </tr>
+            <?php endforeach; ?>
+            </tbody>
+        </table>
+        </div>
+
+        <?php if ( $total > 20 ) : ?>
+            <p class="description">… and <?php echo $total - 20; ?> more rows not shown.</p>
+        <?php endif; ?>
+
+        <p style="margin-top:1.5em">
+            <a href="<?php echo esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG . '&step=4&token=' . $token ) ); ?>"
+               class="button button-primary">
+                Confirm &mdash; Run Import
+            </a>
+            &nbsp;
+            <a href="<?php echo esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG ) ); ?>"
+               class="button"
+               onclick="return confirm('Cancel the import and start over?')">
+                Cancel
+            </a>
+        </p>
+        <?php
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 4 — Import (AJAX progress UI)
+    // -------------------------------------------------------------------------
+
+    private function render_step_import( string $token ): void {
+        $csv_data = get_transient( self::DATA_TRANSIENT . $token );
+        $mapping  = get_transient( self::MAPPING_KEY   . $token );
+
+        if ( ! $csv_data || ! $mapping ) {
+            $this->expired_notice();
+            return;
+        }
+
+        $total = count( $csv_data['rows'] );
+        $nonce = wp_create_nonce( 'kpt_csv_batch_' . $token );
+        ?>
+        <p>Importing <strong><?php echo intval( $total ); ?></strong> users in batches of <?php echo self::BATCH_SIZE; ?>. Do not close this page.</p>
+
+        <div style="max-width:600px;margin-top:1.5em">
+            <div style="background:#e0e0e0;border-radius:4px;height:28px;overflow:hidden">
+                <div id="kpt-bar"
+                     style="background:#2271b1;height:100%;width:0%;transition:width .3s ease;border-radius:4px"></div>
+            </div>
+            <p id="kpt-status" style="margin:.6em 0 0;color:#555">Starting&hellip;</p>
+        </div>
+
+        <div id="kpt-error-list" style="max-width:700px;margin-top:1em;display:none">
+            <strong>Errors:</strong>
+            <ul class="ul-disc" id="kpt-errors" style="margin-top:.4em"></ul>
+        </div>
+
+        <script>
+        (function() {
+            var token      = <?php echo wp_json_encode( $token ); ?>;
+            var nonce      = <?php echo wp_json_encode( $nonce ); ?>;
+            var ajaxurl    = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
+            var total      = <?php echo intval( $total ); ?>;
+            var done       = 0;
+            var offset     = 0;
+            var batchSize  = <?php echo self::BATCH_SIZE; ?>;
+            var resultsUrl = <?php echo wp_json_encode( admin_url( 'users.php?page=' . self::MENU_SLUG . '&step=5&token=' . $token ) ); ?>;
+            var cInserted  = 0, cUpdated = 0, cSkipped = 0, cErrors = 0;
+
+            var bar     = document.getElementById('kpt-bar');
+            var status  = document.getElementById('kpt-status');
+            var errWrap = document.getElementById('kpt-error-list');
+            var errList = document.getElementById('kpt-errors');
+
+            function pct( n, t ) { return t > 0 ? Math.round( n / t * 100 ) : 0; }
+
+            function addErrors( errors ) {
+                if ( ! errors || ! errors.length ) return;
+                errWrap.style.display = 'block';
+                errors.forEach( function(e) {
+                    var li = document.createElement('li');
+                    li.textContent = e;
+                    errList.appendChild(li);
+                });
+            }
+
+            function runBatch() {
+                var fd = new FormData();
+                fd.append( 'action', 'kpt_csv_batch' );
+                fd.append( 'token',  token );
+                fd.append( 'nonce',  nonce );
+                fd.append( 'offset', offset );
+
+                fetch( ajaxurl, { method: 'POST', body: fd, credentials: 'same-origin' } )
+                    .then( function(r) { return r.json(); } )
+                    .then( function(data) {
+                        if ( ! data.success ) {
+                            status.textContent = 'Error: ' + ( data.data || 'unknown error' );
+                            status.style.color = '#c62828';
+                            return;
+                        }
+
+                        done      += data.data.processed;
+                        cInserted += data.data.inserted || 0;
+                        cUpdated  += data.data.updated  || 0;
+                        cSkipped  += data.data.skipped  || 0;
+                        cErrors   += ( data.data.errors || [] ).length;
+                        offset    += batchSize;
+                        addErrors( data.data.errors );
+
+                        var p = pct( done, total );
+                        bar.style.width    = p + '%';
+                        status.textContent = done + ' of ' + total + ' processed (' + p + '%)' +
+                            ' — inserted: ' + cInserted + ', updated: ' + cUpdated +
+                            ', skipped: ' + cSkipped + ', errors: ' + cErrors;
+
+                        if ( data.data.done ) {
+                            bar.style.width      = '100%';
+                            bar.style.background = '#46b450';
+                            status.textContent   = 'Import complete. Redirecting…';
+                            setTimeout( function() { window.location = resultsUrl; }, 1200 );
+                        } else {
+                            runBatch();
+                        }
+                    } )
+                    .catch( function(err) {
+                        status.textContent = 'Network error — ' + err.message + '. Retrying in 3s…';
+                        status.style.color = '#c62828';
+                        setTimeout( runBatch, 3000 );
+                    } );
+            }
+
+            runBatch();
+        })();
+        </script>
+        <?php
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 5 — Results
     // -------------------------------------------------------------------------
 
     private function render_step_results( string $token ): void {
@@ -344,92 +545,7 @@ class KPT_CSV_User_Importer {
             </a>
         </p>
         <?php
-
         delete_transient( self::RESULTS_KEY . $token );
-    }
-
-    // -------------------------------------------------------------------------
-    // Step 3 — Preview
-    // -------------------------------------------------------------------------
-
-    private function render_step_preview( string $token ): void {
-        $csv_data = get_transient( self::DATA_TRANSIENT . $token );
-        $mapping  = get_transient( self::MAPPING_KEY   . $token );
-
-        if ( ! $csv_data || ! $mapping ) {
-            $this->expired_notice();
-            return;
-        }
-
-        $headers   = $csv_data['headers'];
-        $all_rows  = $csv_data['rows'];
-        $preview   = array_slice( $all_rows, 0, 20 );
-        $total     = count( $all_rows );
-
-        // Resolve display labels for mapped columns only
-        $core_fields = $this->get_core_fields();
-        $col_labels  = [];
-        foreach ( $mapping as $idx => $map ) {
-            if ( $map['target'] === 'core' ) {
-                $col_labels[ $idx ] = ( $core_fields[ $map['key'] ] ?? $map['key'] ) . ' [core]';
-            } else {
-                $col_labels[ $idx ] = $map['key'] . ' [meta]';
-            }
-        }
-        ?>
-        <p>
-            Showing the first <?php echo min( 20, $total ); ?> of <strong><?php echo $total; ?></strong> rows
-            as they will be imported based on your mapping.<br>
-            Columns set to <em>Skip</em> are hidden.
-        </p>
-
-        <div style="overflow-x:auto;max-width:100%">
-        <table class="widefat striped" style="font-size:12px">
-            <thead>
-                <tr>
-                    <th>#</th>
-                    <?php foreach ( $col_labels as $idx => $label ) : ?>
-                        <th title="CSV: <?php echo esc_attr( $headers[ $idx ] ); ?>">
-                            <?php echo esc_html( $label ); ?>
-                        </th>
-                    <?php endforeach; ?>
-                </tr>
-            </thead>
-            <tbody>
-            <?php foreach ( $preview as $r => $row ) : ?>
-                <tr>
-                    <td style="color:#888"><?php echo $r + 1; ?></td>
-                    <?php foreach ( $col_labels as $idx => $label ) :
-                        $val = trim( $row[ $idx ] ?? '' );
-                        $empty = ( $val === '' );
-                        ?>
-                        <td style="<?php echo $empty ? 'color:#bbb' : ''; ?>">
-                            <?php echo $empty ? '<em>empty</em>' : esc_html( mb_strimwidth( $val, 0, 60, '…' ) ); ?>
-                        </td>
-                    <?php endforeach; ?>
-                </tr>
-            <?php endforeach; ?>
-            </tbody>
-        </table>
-        </div>
-
-        <?php if ( $total > 20 ) : ?>
-            <p class="description">… and <?php echo $total - 20; ?> more rows not shown.</p>
-        <?php endif; ?>
-
-        <p style="margin-top:1.5em">
-            <a href="<?php echo esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG . '&step=4&token=' . $token ) ); ?>"
-               class="button button-primary">
-                Confirm &mdash; Run Import
-            </a>
-            &nbsp;
-            <a href="<?php echo esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG ) ); ?>"
-               class="button"
-               onclick="return confirm('Cancel the import and start over?')">
-                Cancel
-            </a>
-        </p>
-        <?php
     }
 
     // -------------------------------------------------------------------------
@@ -533,7 +649,6 @@ class KPT_CSV_User_Importer {
                 $headers = array_map( 'trim', $row );
                 continue;
             }
-            // Skip blank rows
             if ( count( array_filter( $row, 'strlen' ) ) === 0 ) {
                 continue;
             }
@@ -547,9 +662,9 @@ class KPT_CSV_User_Importer {
         $token = strtolower( wp_generate_password( 20, false ) );
 
         // Sanitise role — never allow administrator via import
-        $raw_role     = sanitize_key( $_POST['default_role'] ?? '' );
-        $safe_role    = ( $raw_role !== '' && $raw_role !== 'administrator' && isset( wp_roles()->roles[ $raw_role ] ) )
-                        ? $raw_role : '';
+        $raw_role  = sanitize_key( $_POST['default_role'] ?? '' );
+        $safe_role = ( $raw_role !== '' && $raw_role !== 'administrator' && isset( wp_roles()->roles[ $raw_role ] ) )
+                     ? $raw_role : '';
 
         set_transient( self::DATA_TRANSIENT . $token, [
             'headers'            => $headers,
@@ -561,117 +676,6 @@ class KPT_CSV_User_Importer {
 
         wp_safe_redirect( admin_url( 'users.php?page=' . self::MENU_SLUG . '&step=2&token=' . $token ) );
         exit;
-    }
-
-    // -------------------------------------------------------------------------
-    // Step 4 — Import (AJAX progress UI)
-    // -------------------------------------------------------------------------
-
-    private function render_step_import( string $token ): void {
-        $csv_data = get_transient( self::DATA_TRANSIENT . $token );
-        $mapping  = get_transient( self::MAPPING_KEY   . $token );
-
-        if ( ! $csv_data || ! $mapping ) {
-            $this->expired_notice();
-            return;
-        }
-
-        $total = count( $csv_data['rows'] );
-        $nonce = wp_create_nonce( 'kpt_csv_batch_' . $token );
-        ?>
-        <p>Importing <strong><?php echo intval( $total ); ?></strong> users in batches of <?php echo self::BATCH_SIZE; ?>. Do not close this page.</p>
-
-        <div style="max-width:600px;margin-top:1.5em">
-            <div style="background:#e0e0e0;border-radius:4px;height:28px;overflow:hidden">
-                <div id="kpt-bar"
-                     style="background:#2271b1;height:100%;width:0%;transition:width .3s ease;border-radius:4px"></div>
-            </div>
-            <p id="kpt-status" style="margin:.6em 0 0;color:#555">Starting&hellip;</p>
-        </div>
-
-        <div id="kpt-error-list" style="max-width:700px;margin-top:1em;display:none">
-            <strong>Errors:</strong>
-            <ul class="ul-disc" id="kpt-errors" style="margin-top:.4em"></ul>
-        </div>
-
-        <script>
-        (function() {
-            var token   = <?php echo wp_json_encode( $token ); ?>;
-            var nonce   = <?php echo wp_json_encode( $nonce ); ?>;
-            var ajaxurl = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
-            var total   = <?php echo intval( $total ); ?>;
-            var done    = 0;
-            var offset  = 0;
-            var batchSize = <?php echo self::BATCH_SIZE; ?>;
-            var resultsUrl = <?php echo wp_json_encode( admin_url( 'users.php?page=' . self::MENU_SLUG . '&step=5&token=' . $token ) ); ?>;
-            var cInserted = 0, cUpdated = 0, cSkipped = 0, cErrors = 0;
-
-            var bar    = document.getElementById('kpt-bar');
-            var status = document.getElementById('kpt-status');
-            var errWrap = document.getElementById('kpt-error-list');
-            var errList = document.getElementById('kpt-errors');
-
-            function pct( n, t ) { return t > 0 ? Math.round( n / t * 100 ) : 0; }
-
-            function addErrors( errors ) {
-                if ( ! errors || ! errors.length ) return;
-                errWrap.style.display = 'block';
-                errors.forEach( function(e) {
-                    var li = document.createElement('li');
-                    li.textContent = e;
-                    errList.appendChild(li);
-                });
-            }
-
-            function runBatch() {
-                var fd = new FormData();
-                fd.append( 'action',  'kpt_csv_batch' );
-                fd.append( 'token',   token );
-                fd.append( 'nonce',   nonce );
-                fd.append( 'offset',  offset );
-
-                fetch( ajaxurl, { method: 'POST', body: fd, credentials: 'same-origin' } )
-                    .then( function(r) { return r.json(); } )
-                    .then( function(data) {
-                        if ( ! data.success ) {
-                            status.textContent = 'Error: ' + ( data.data || 'unknown error' );
-                            status.style.color = '#c62828';
-                            return;
-                        }
-
-                        done      += data.data.processed;
-                        cInserted += data.data.inserted || 0;
-                        cUpdated  += data.data.updated  || 0;
-                        cSkipped  += data.data.skipped  || 0;
-                        cErrors   += ( data.data.errors || [] ).length;
-                        offset += batchSize;
-                        addErrors( data.data.errors );
-
-                        var p = pct( done, total );
-                        bar.style.width = p + '%';
-                        status.textContent = done + ' of ' + total + ' processed (' + p + '%)' +
-                ' — inserted: ' + cInserted + ', updated: ' + cUpdated + ', skipped: ' + cSkipped + ', errors: ' + cErrors;
-
-                        if ( data.data.done ) {
-                            bar.style.width     = '100%';
-                            bar.style.background = '#46b450';
-                            status.textContent  = 'Import complete. Redirecting…';
-                            setTimeout( function() { window.location = resultsUrl; }, 1200 );
-                        } else {
-                            runBatch();
-                        }
-                    } )
-                    .catch( function(err) {
-                        status.textContent = 'Network error — ' + err.message + '. Retrying in 3s…';
-                        status.style.color = '#c62828';
-                        setTimeout( runBatch, 3000 );
-                    } );
-            }
-
-            runBatch();
-        })();
-        </script>
-        <?php
     }
 
     // -------------------------------------------------------------------------
@@ -713,7 +717,7 @@ class KPT_CSV_User_Importer {
             'skip_log' => [],
         ];
 
-        $batch_errors = [];
+        $batch_errors   = [];
         $batch_inserted = 0;
         $batch_updated  = 0;
         $batch_skipped  = 0;
@@ -731,10 +735,7 @@ class KPT_CSV_User_Importer {
                 }
             }
 
-            // Auto-set account_status for UM unless already in CSV
-            if ( ! isset( $meta_data['account_status'] ) ) {
-                $meta_data['account_status'] = 'approved';
-            }
+            $csv_row_label = 'Row ' . ( $line_num + 2 );
 
             // Generate email if missing
             $email_was_generated = false;
@@ -763,8 +764,6 @@ class KPT_CSV_User_Importer {
                 $existing = $this->find_user_by_login( $core_data['user_login'] );
             }
 
-            $csv_row_label = 'Row ' . ( $line_num + 2 );
-
             if ( $existing ) {
                 if ( $update_existing === 'skip' ) {
                     $results['skipped']++;
@@ -781,8 +780,8 @@ class KPT_CSV_User_Importer {
                 $result = wp_update_user( $core_data );
                 if ( is_wp_error( $result ) ) {
                     $err = $csv_row_label . ': ' . $result->get_error_message();
-                    $results['errors'][]  = $err;
-                    $batch_errors[]       = $err;
+                    $results['errors'][] = $err;
+                    $batch_errors[]      = $err;
                     continue;
                 }
                 $user_id = $result;
@@ -805,7 +804,6 @@ class KPT_CSV_User_Importer {
                 } elseif ( empty( $core_data['role'] ) ) {
                     $core_data['role'] = 'subscriber';
                 } elseif ( $core_data['role'] === 'administrator' ) {
-                    // Never allow admin promotion via CSV
                     $core_data['role'] = 'subscriber';
                 }
 
@@ -819,8 +817,8 @@ class KPT_CSV_User_Importer {
 
                 if ( is_wp_error( $result ) ) {
                     $err = $csv_row_label . ': ' . $result->get_error_message();
-                    $results['errors'][]  = $err;
-                    $batch_errors[]       = $err;
+                    $results['errors'][] = $err;
+                    $batch_errors[]      = $err;
                     continue;
                 }
                 $user_id = $result;
@@ -836,11 +834,9 @@ class KPT_CSV_User_Importer {
 
         $is_done = ( $offset + self::BATCH_SIZE ) >= count( $rows );
 
-        // Save cumulative progress
         set_transient( self::PROGRESS_KEY . $token, $results, self::TTL );
 
         if ( $is_done ) {
-            // Persist final results and clean up
             set_transient( self::RESULTS_KEY . $token, $results, 600 );
             delete_transient( self::DATA_TRANSIENT . $token );
             delete_transient( self::MAPPING_KEY    . $token );
@@ -861,9 +857,6 @@ class KPT_CSV_User_Importer {
     // Helpers
     // -------------------------------------------------------------------------
 
-    /**
-     * Fetch distinct non-internal meta keys already in the database.
-     */
     private function get_existing_meta_keys(): array {
         global $wpdb;
 
@@ -888,9 +881,6 @@ class KPT_CSV_User_Importer {
         return array_values( array_diff( (array) $keys, $skip ) );
     }
 
-    /**
-     * Core wp_users / wp_insert_user fields the admin can map to.
-     */
     private function get_core_fields(): array {
         return [
             'user_email'   => 'Email address',
@@ -905,54 +895,40 @@ class KPT_CSV_User_Importer {
         ];
     }
 
-    /**
-     * Try to auto-match a CSV column header to a known field.
-     * Returns 'core:key', 'meta:key', 'meta:__new__', or '' (no match → skip).
-     */
     private function auto_detect( string $header, array $core_fields, array $existing_keys ): string {
         $norm = strtolower( trim( $header ) );
 
-        // Direct core match
         if ( isset( $core_fields[ $norm ] ) ) {
             return 'core:' . $norm;
         }
 
-        // Common aliases
         $aliases = [
-            'email'          => 'core:user_email',
-            'e-mail'         => 'core:user_email',
-            'username'       => 'core:user_login',
-            'login'          => 'core:user_login',
-            'password'       => 'core:user_pass',
-            'pass'           => 'core:user_pass',
-            'firstname'      => 'core:first_name',
-            'lastname'       => 'core:last_name',
-            'surname'        => 'core:last_name',
-            'displayname'    => 'core:display_name',
-            'website'        => 'core:user_url',
-            'url'            => 'core:user_url',
-            'bio'            => 'core:description',
-            'about'          => 'core:description',
+            'email'       => 'core:user_email',
+            'e-mail'      => 'core:user_email',
+            'username'    => 'core:user_login',
+            'login'       => 'core:user_login',
+            'password'    => 'core:user_pass',
+            'pass'        => 'core:user_pass',
+            'firstname'   => 'core:first_name',
+            'lastname'    => 'core:last_name',
+            'surname'     => 'core:last_name',
+            'displayname' => 'core:display_name',
+            'website'     => 'core:user_url',
+            'url'         => 'core:user_url',
+            'bio'         => 'core:description',
+            'about'       => 'core:description',
         ];
         $norm_nospace = str_replace( [ ' ', '-', '_' ], '', $norm );
         if ( isset( $aliases[ $norm ] ) )         return $aliases[ $norm ];
         if ( isset( $aliases[ $norm_nospace ] ) ) return $aliases[ $norm_nospace ];
 
-        // Existing meta match
         if ( in_array( $norm, $existing_keys, true ) ) {
             return 'meta:' . $norm;
         }
 
-        // No match — default to "New meta key" so nothing is silently skipped
         return 'meta:__new__';
     }
 
-    /**
-     * Generate a unique user_login from a base string.
-     */
-    /**
-     * Find a user by email using a direct DB query — bypasses WP object cache.
-     */
     private function find_user_by_email( string $email ): ?WP_User {
         global $wpdb;
         $id = $wpdb->get_var( $wpdb->prepare(
@@ -962,9 +938,6 @@ class KPT_CSV_User_Importer {
         return $id ? new WP_User( (int) $id ) : null;
     }
 
-    /**
-     * Find a user by login using a direct DB query — bypasses WP object cache.
-     */
     private function find_user_by_login( string $login ): ?WP_User {
         global $wpdb;
         $id = $wpdb->get_var( $wpdb->prepare(
@@ -975,12 +948,10 @@ class KPT_CSV_User_Importer {
     }
 
     private function unique_login( string $base ): string {
-        // Strip spaces and any characters WordPress considers invalid in a username
-        $base = preg_replace( '/\s+/', '', $base );          // remove all whitespace
-        $base = preg_replace( '/[^a-z0-9._\-@]/i', '', $base ); // keep safe chars only
-        $base = strtolower( trim( $base, '.-_' ) );           // lowercase, trim edge punctuation
-        $base = $base ?: 'user';
-
+        $base    = preg_replace( '/\s+/', '', $base );
+        $base    = preg_replace( '/[^a-z0-9._\-@]/i', '', $base );
+        $base    = strtolower( trim( $base, '.-_' ) );
+        $base    = $base ?: 'user';
         $login   = $base;
         $counter = 1;
         while ( username_exists( $login ) ) {
@@ -990,9 +961,6 @@ class KPT_CSV_User_Importer {
         return $login;
     }
 
-    /**
-     * Detect the most likely CSV delimiter from the first line.
-     */
     private function detect_delimiter( string $line ): string {
         $candidates = [ ',' => 0, ';' => 0, "\t" => 0, '|' => 0 ];
         foreach ( array_keys( $candidates ) as $d ) {
@@ -1002,6 +970,10 @@ class KPT_CSV_User_Importer {
         return array_key_first( $candidates );
     }
 
+    private function expired_notice(): void {
+        echo '<div class="notice notice-error"><p>Session expired or token invalid. '
+           . '<a href="' . esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG ) ) . '">Start over</a>.</p></div>';
+    }
 
     // =========================================================================
     // Manage Users page
@@ -1014,19 +986,16 @@ class KPT_CSV_User_Importer {
 
         global $wpdb;
 
-        // ── Filters from GET ─────────────────────────────────────────────────
-        $search       = sanitize_text_field( $_GET['s']            ?? '' );
-        $role_filter  = sanitize_key(        $_GET['role']         ?? '' );
-        $gen_filter   = sanitize_key(        $_GET['gen_email']    ?? '' );
-        $paged        = max( 1, absint(      $_GET['paged']        ?? 1 ) );
-        $per_page     = 50;
-        $offset       = ( $paged - 1 ) * $per_page;
+        $search      = sanitize_text_field( $_GET['s']         ?? '' );
+        $role_filter = sanitize_key(        $_GET['role']      ?? '' );
+        $gen_filter  = sanitize_key(        $_GET['gen_email'] ?? '' );
+        $paged       = max( 1, absint(      $_GET['paged']     ?? 1 ) );
+        $per_page    = 50;
+        $offset      = ( $paged - 1 ) * $per_page;
 
-        // ── Build query ───────────────────────────────────────────────────────
-        $where   = [ "u.ID != %d" ];
-        $params  = [ get_current_user_id() ];
+        $where  = [ "u.ID != %d" ];
+        $params = [ get_current_user_id() ];
 
-        // Exclude administrators
         $admin_ids = $wpdb->get_col(
             "SELECT user_id FROM {$wpdb->usermeta}
              WHERE meta_key = '{$wpdb->prefix}capabilities'
@@ -1089,13 +1058,9 @@ class KPT_CSV_User_Importer {
         ) );
 
         $total_pages = max( 1, ceil( $total / $per_page ) );
-
-        // ── All available roles ───────────────────────────────────────────────
-        $all_roles = array_keys( wp_roles()->roles );
-
-        // ── Page URL helper ───────────────────────────────────────────────────
-        $base_url = admin_url( 'users.php?page=' . self::MENU_SLUG . '-manage' );
-        $filter_url = add_query_arg( array_filter( [
+        $all_roles   = array_keys( wp_roles()->roles );
+        $base_url    = admin_url( 'users.php?page=' . self::MENU_SLUG . '-manage' );
+        $filter_url  = add_query_arg( array_filter( [
             's'         => $search,
             'role'      => $role_filter,
             'gen_email' => $gen_filter,
@@ -1134,8 +1099,7 @@ class KPT_CSV_User_Importer {
                 <select name="role">
                     <option value="">— All roles —</option>
                     <?php foreach ( $all_roles as $r ) : ?>
-                        <option value="<?php echo esc_attr( $r ); ?>"
-                            <?php selected( $role_filter, $r ); ?>>
+                        <option value="<?php echo esc_attr( $r ); ?>" <?php selected( $role_filter, $r ); ?>>
                             <?php echo esc_html( ucfirst( $r ) ); ?>
                         </option>
                     <?php endforeach; ?>
@@ -1198,8 +1162,8 @@ class KPT_CSV_User_Importer {
                         <tr><td colspan="7" style="text-align:center;color:#888;padding:2em">No users found.</td></tr>
                     <?php else : ?>
                         <?php foreach ( $users as $u ) :
-                            $caps  = maybe_unserialize( $u->capabilities );
-                            $roles = is_array( $caps ) ? implode( ', ', array_keys( $caps ) ) : '—';
+                            $caps   = maybe_unserialize( $u->capabilities );
+                            $roles  = is_array( $caps ) ? implode( ', ', array_keys( $caps ) ) : '—';
                             $is_gen = ( $u->gen_email === '1' );
                         ?>
                         <tr>
@@ -1240,12 +1204,12 @@ class KPT_CSV_User_Importer {
 
         <script>
         (function() {
-            var checkAll = document.getElementById('kpt-check-all');
-            var delBtn   = document.getElementById('kpt-delete-btn');
-            var selCount = document.getElementById('kpt-sel-count');
-            var ajaxurl  = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
-            var nonce    = <?php echo wp_json_encode( $nonce ); ?>;
-            var manageUrl = <?php echo wp_json_encode( $base_url ); ?>;
+            var checkAll   = document.getElementById('kpt-check-all');
+            var delBtn     = document.getElementById('kpt-delete-btn');
+            var selCount   = document.getElementById('kpt-sel-count');
+            var ajaxurl    = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
+            var nonce      = <?php echo wp_json_encode( $nonce ); ?>;
+            var manageUrl  = <?php echo wp_json_encode( $base_url ); ?>;
             var roleSelect = document.getElementById('kpt-role-select');
             var roleBtn    = document.getElementById('kpt-role-btn');
 
@@ -1256,9 +1220,9 @@ class KPT_CSV_User_Importer {
 
             function updateUI() {
                 var n = getSelected().length;
-                delBtn.disabled    = ( n === 0 );
+                delBtn.disabled     = ( n === 0 );
                 roleSelect.disabled = ( n === 0 );
-                roleBtn.disabled   = ( n === 0 );
+                roleBtn.disabled    = ( n === 0 );
                 selCount.textContent = n > 0 ? n + ' selected' : '';
             }
 
@@ -1278,7 +1242,7 @@ class KPT_CSV_User_Importer {
                 if ( ids.length === 0 ) return;
                 if ( ! confirm( 'Permanently delete ' + ids.length + ' user(s) and ALL their meta? This cannot be undone.' ) ) return;
 
-                delBtn.disabled = true;
+                delBtn.disabled    = true;
                 delBtn.textContent = 'Deleting…';
 
                 var fd = new FormData();
@@ -1293,13 +1257,13 @@ class KPT_CSV_User_Importer {
                             window.location = manageUrl + '&deleted=' + data.data.deleted;
                         } else {
                             alert( 'Error: ' + ( data.data || 'unknown' ) );
-                            delBtn.disabled = false;
+                            delBtn.disabled    = false;
                             delBtn.textContent = 'Delete selected + their meta';
                         }
                     })
                     .catch( function(e) {
                         alert( 'Network error: ' + e.message );
-                        delBtn.disabled = false;
+                        delBtn.disabled    = false;
                         delBtn.textContent = 'Delete selected + their meta';
                     });
             });
@@ -1310,14 +1274,14 @@ class KPT_CSV_User_Importer {
                 if ( ids.length === 0 || role === '' ) return;
                 if ( ! confirm( 'Set ' + ids.length + ' user(s) to role "' + role + '"?' ) ) return;
 
-                roleBtn.disabled = true;
+                roleBtn.disabled    = true;
                 roleBtn.textContent = 'Applying…';
 
                 var fd = new FormData();
-                fd.append( 'action', 'kpt_bulk_delete' );
-                fd.append( 'nonce',  nonce );
+                fd.append( 'action',      'kpt_bulk_delete' );
+                fd.append( 'nonce',       nonce );
                 fd.append( 'bulk_action', 'set_role' );
-                fd.append( 'role', role );
+                fd.append( 'role',        role );
                 ids.forEach( function(id) { fd.append( 'ids[]', id ); } );
 
                 fetch( ajaxurl, { method: 'POST', body: fd, credentials: 'same-origin' } )
@@ -1327,13 +1291,13 @@ class KPT_CSV_User_Importer {
                             window.location = manageUrl + '&role_set=' + data.data.updated;
                         } else {
                             alert( 'Error: ' + ( data.data || 'unknown' ) );
-                            roleBtn.disabled = false;
+                            roleBtn.disabled    = false;
                             roleBtn.textContent = 'Apply role';
                         }
                     })
                     .catch( function(e) {
                         alert( 'Network error: ' + e.message );
-                        roleBtn.disabled = false;
+                        roleBtn.disabled    = false;
                         roleBtn.textContent = 'Apply role';
                     });
             });
@@ -1343,7 +1307,7 @@ class KPT_CSV_User_Importer {
     }
 
     // -------------------------------------------------------------------------
-    // AJAX: bulk delete users + meta
+    // AJAX: bulk delete / role change
     // -------------------------------------------------------------------------
 
     public function handle_bulk_delete(): void {
@@ -1357,11 +1321,10 @@ class KPT_CSV_User_Importer {
 
         global $wpdb;
 
-        $raw_ids      = $_POST['ids'] ?? [];
-        $bulk_action  = sanitize_key( $_POST['bulk_action'] ?? 'delete' );
-        $current_id   = get_current_user_id();
+        $raw_ids     = $_POST['ids'] ?? [];
+        $bulk_action = sanitize_key( $_POST['bulk_action'] ?? 'delete' );
+        $current_id  = get_current_user_id();
 
-        // Sanitise and exclude current user + admins
         $admin_ids = $wpdb->get_col(
             "SELECT user_id FROM {$wpdb->usermeta}
              WHERE meta_key = '{$wpdb->prefix}capabilities'
@@ -1380,7 +1343,6 @@ class KPT_CSV_User_Importer {
             wp_send_json_error( 'No valid user IDs.' );
         }
 
-        // ── Set role ──────────────────────────────────────────────────────────
         if ( $bulk_action === 'set_role' ) {
             $role = sanitize_key( $_POST['role'] ?? '' );
             if ( $role === '' || $role === 'administrator' || ! isset( wp_roles()->roles[ $role ] ) ) {
@@ -1395,10 +1357,6 @@ class KPT_CSV_User_Importer {
             wp_send_json_success( [ 'updated' => $updated ] );
         }
 
-        // ── Delete ─────────────────────────────────────────────────────────────
-        // Use wp_delete_user() so WP fires proper hooks, cleans internal caches,
-        // and removes the user from wp-admin listings correctly.
-        // Then do a direct meta sweep to catch any orphaned rows wp_delete_user() misses.
         $deleted = 0;
         foreach ( $safe_ids as $uid ) {
             if ( wp_delete_user( $uid ) ) {
@@ -1406,7 +1364,6 @@ class KPT_CSV_User_Importer {
             }
         }
 
-        // Sweep any remaining orphaned meta rows (wp_delete_user doesn't always clean these)
         if ( ! empty( $safe_ids ) ) {
             $placeholders = implode( ',', array_fill( 0, count( $safe_ids ), '%d' ) );
             $wpdb->query( $wpdb->prepare(
@@ -1418,9 +1375,477 @@ class KPT_CSV_User_Importer {
         wp_send_json_success( [ 'deleted' => $deleted ] );
     }
 
-    private function expired_notice(): void {
-        echo '<div class="notice notice-error"><p>Session expired or token invalid. '
-           . '<a href="' . esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG ) ) . '">Start over</a>.</p></div>';
+    // =========================================================================
+    // Import Profile Photos page
+    // =========================================================================
+
+    public function render_photos_page(): void {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die( 'Insufficient permissions.' );
+        }
+
+        global $wpdb;
+
+        // Candidate source meta keys — any non-internal key with a non-empty value
+        $meta_keys = $wpdb->get_col(
+            "SELECT DISTINCT meta_key
+             FROM {$wpdb->usermeta}
+             WHERE meta_key NOT LIKE '\_%'
+               AND meta_key NOT LIKE 'wp\_%'
+               AND meta_key NOT LIKE 'closedpostboxes\_%'
+               AND meta_key NOT LIKE 'metaboxhidden\_%'
+               AND meta_key NOT LIKE 'edit\_%'
+               AND meta_key NOT LIKE 'screen\_%'
+               AND meta_value != ''
+             ORDER BY meta_key ASC
+             LIMIT 300"
+        );
+
+        $nonce = wp_create_nonce( 'kpt_photo_import' );
+        ?>
+        <div class="wrap">
+            <h1>Import Profile Photos</h1>
+            <p>
+                <a href="<?php echo esc_url( admin_url( 'users.php?page=' . self::MENU_SLUG . '-manage' ) ); ?>" class="button">
+                    &larr; Manage Users
+                </a>
+            </p>
+
+            <p>
+                Downloads the image from the URL stored in the <strong>source meta key</strong> and saves it to
+                <code><?php echo esc_html( $this->photo_base_url() ); ?>{user_id}/profile_photo.{ext}</code>.
+                The resulting local URL is then written to the <strong>destination meta key</strong>.
+            </p>
+
+            <table class="form-table" role="presentation" style="max-width:680px">
+                <tr>
+                    <th scope="row"><label for="kpt-source-key">Source meta key</label></th>
+                    <td>
+                        <select id="kpt-source-key" style="min-width:260px">
+                            <option value="">— Select a meta key —</option>
+                            <?php foreach ( $meta_keys as $mk ) : ?>
+                                <option value="<?php echo esc_attr( $mk ); ?>">
+                                    <?php echo esc_html( $mk ); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                        <p class="description">The user meta key whose value contains the remote image URL to fetch.</p>
+                    </td>
+                </tr>
+                <tr>
+                    <th scope="row"><label for="kpt-dest-key">Destination meta key</label></th>
+                    <td>
+                        <input type="text"
+                               id="kpt-dest-key"
+                               value="profile_photo"
+                               style="width:260px"
+                               placeholder="profile_photo">
+                        <p class="description">
+                            User meta key where the downloaded image URL will be saved.<br>
+                            Defaults to <code>profile_photo</code>. Must not be empty.
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <th scope="row">Override</th>
+                    <td>
+                        <label>
+                            <input type="checkbox" id="kpt-photo-override">
+                            Overwrite if destination meta key already has a value
+                        </label>
+                    </td>
+                </tr>
+            </table>
+
+            <div id="kpt-photo-stats" style="margin:1.5em 0;display:none">
+                <table class="widefat" style="max-width:460px">
+                    <tbody>
+                        <tr><th>Users with a value in source key</th><td id="kpt-stat-total">—</td></tr>
+                        <tr><th>Already have destination meta set</th><td id="kpt-stat-done">—</td></tr>
+                        <tr><th>Pending</th><td id="kpt-stat-pending"><strong>—</strong></td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <div id="kpt-photo-actions" style="display:none;margin-bottom:1.5em">
+                <button id="kpt-photo-start" class="button button-primary" disabled>
+                    Start Photo Import (pending only)
+                </button>
+                &nbsp;
+                <button id="kpt-photo-start-all" class="button" disabled>
+                    Import all (ignore skip logic)
+                </button>
+            </div>
+
+            <div id="kpt-no-key-msg" style="display:none">
+                <p class="notice notice-warning inline" style="padding:.6em 1em">
+                    No users have a value for the selected source meta key.
+                </p>
+            </div>
+
+            <div id="kpt-photo-ui" style="display:none;max-width:600px;margin-top:1.5em">
+                <div style="background:#e0e0e0;border-radius:4px;height:28px;overflow:hidden">
+                    <div id="kpt-photo-bar"
+                         style="background:#2271b1;height:100%;width:0%;transition:width .3s ease;border-radius:4px"></div>
+                </div>
+                <p id="kpt-photo-status" style="margin:.6em 0 0;color:#555">Starting&hellip;</p>
+                <div id="kpt-photo-errors" style="display:none;margin-top:1em">
+                    <strong>Errors / skips:</strong>
+                    <ul class="ul-disc" id="kpt-photo-err-list"
+                        style="max-height:300px;overflow-y:auto;margin:.4em 0 0 1.5em;font-size:12px"></ul>
+                </div>
+            </div>
+
+            <div id="kpt-photo-done" style="display:none;margin-top:1.5em">
+                <div class="notice notice-success inline" style="padding:.6em 1em">
+                    <p id="kpt-photo-summary"></p>
+                </div>
+                <p style="margin-top:.8em">
+                    <button id="kpt-photo-again" class="button">Run again with same settings</button>
+                </p>
+            </div>
+        </div>
+
+        <script>
+        (function() {
+            var ajaxurl     = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
+            var nonce       = <?php echo wp_json_encode( $nonce ); ?>;
+            var batchSz     = 10;
+            var offset = 0, done = 0, total = 0;
+            var cOk = 0, cSkip = 0, cErr = 0;
+
+            var sourceKey   = document.getElementById('kpt-source-key');
+            var destKey     = document.getElementById('kpt-dest-key');
+            var override    = document.getElementById('kpt-photo-override');
+            var statsDiv    = document.getElementById('kpt-photo-stats');
+            var actionsDiv  = document.getElementById('kpt-photo-actions');
+            var noKeyMsg    = document.getElementById('kpt-no-key-msg');
+            var statTotal   = document.getElementById('kpt-stat-total');
+            var statDone    = document.getElementById('kpt-stat-done');
+            var statPend    = document.getElementById('kpt-stat-pending');
+            var startBtn    = document.getElementById('kpt-photo-start');
+            var startAllBtn = document.getElementById('kpt-photo-start-all');
+            var bar         = document.getElementById('kpt-photo-bar');
+            var status      = document.getElementById('kpt-photo-status');
+            var ui          = document.getElementById('kpt-photo-ui');
+            var errWrap     = document.getElementById('kpt-photo-errors');
+            var errList     = document.getElementById('kpt-photo-err-list');
+            var doneDiv     = document.getElementById('kpt-photo-done');
+            var summary     = document.getElementById('kpt-photo-summary');
+            var againBtn    = document.getElementById('kpt-photo-again');
+
+            function pct(n, t){ return t > 0 ? Math.round(n / t * 100) : 0; }
+
+            function addErrors(items) {
+                if (!items || !items.length) return;
+                errWrap.style.display = 'block';
+                items.forEach(function(e) {
+                    var li = document.createElement('li');
+                    li.textContent = e;
+                    errList.appendChild(li);
+                });
+            }
+
+            function fetchStats() {
+                var sk = sourceKey.value;
+                var dk = destKey.value.trim();
+                statsDiv.style.display   = 'none';
+                actionsDiv.style.display = 'none';
+                noKeyMsg.style.display   = 'none';
+                doneDiv.style.display    = 'none';
+                ui.style.display         = 'none';
+
+                if (!sk || !dk) return;
+
+                var fd = new FormData();
+                fd.append('action',     'kpt_photo_import_batch');
+                fd.append('nonce',      nonce);
+                fd.append('source_key', sk);
+                fd.append('dest_key',   dk);
+                fd.append('count_only', '1');
+
+                fetch(ajaxurl, {method: 'POST', body: fd, credentials: 'same-origin'})
+                    .then(function(r){ return r.json(); })
+                    .then(function(data) {
+                        if (!data.success) return;
+                        total = data.data.total;
+                        var already  = data.data.already_done;
+                        var pending  = Math.max(0, total - already);
+
+                        if (total === 0) {
+                            noKeyMsg.style.display = 'block';
+                            return;
+                        }
+
+                        statTotal.textContent = total;
+                        statDone.textContent  = already;
+                        statPend.innerHTML    = '<strong>' + pending + '</strong>';
+                        statsDiv.style.display   = 'block';
+                        actionsDiv.style.display = 'block';
+
+                        startBtn.disabled    = (pending === 0);
+                        startAllBtn.disabled = (total === 0);
+                        startBtn.textContent    = 'Start Photo Import (' + pending + ' pending)';
+                        startAllBtn.textContent = 'Import all (' + total + ', ignore skip logic)';
+                    });
+            }
+
+            sourceKey.addEventListener('change', fetchStats);
+            destKey.addEventListener('change',   fetchStats);
+
+            function runBatch(overrideAll) {
+                var fd = new FormData();
+                fd.append('action',     'kpt_photo_import_batch');
+                fd.append('nonce',      nonce);
+                fd.append('source_key', sourceKey.value);
+                fd.append('dest_key',   destKey.value.trim());
+                fd.append('offset',     offset);
+                fd.append('batch',      batchSz);
+                fd.append('override',   overrideAll ? '1' : (override.checked ? '1' : '0'));
+
+                fetch(ajaxurl, {method: 'POST', body: fd, credentials: 'same-origin'})
+                    .then(function(r){ return r.json(); })
+                    .then(function(data) {
+                        if (!data.success) {
+                            status.textContent = 'Error: ' + (data.data || 'unknown');
+                            status.style.color = '#c62828';
+                            return;
+                        }
+                        done   += data.data.processed;
+                        cOk    += data.data.imported  || 0;
+                        cSkip  += data.data.skipped   || 0;
+                        cErr   += data.data.errors ? data.data.errors.length : 0;
+                        offset += batchSz;
+                        addErrors(data.data.errors);
+
+                        var p = pct(done, total);
+                        bar.style.width    = p + '%';
+                        status.textContent = done + ' of ' + total + ' processed (' + p + '%) — '
+                            + 'imported: ' + cOk + ', skipped: ' + cSkip + ', errors: ' + cErr;
+
+                        if (data.data.done) {
+                            bar.style.width       = '100%';
+                            bar.style.background  = '#46b450';
+                            doneDiv.style.display = 'block';
+                            summary.textContent   = 'Done. Imported: ' + cOk
+                                + ', skipped: ' + cSkip + ', errors: ' + cErr + '.';
+                            startBtn.disabled    = false;
+                            startAllBtn.disabled = false;
+                        } else {
+                            runBatch(overrideAll);
+                        }
+                    })
+                    .catch(function(e) {
+                        status.textContent = 'Network error — ' + e.message + '. Retrying in 3s…';
+                        status.style.color = '#c62828';
+                        setTimeout(function(){ runBatch(overrideAll); }, 3000);
+                    });
+            }
+
+            function startImport(overrideAll) {
+                if (!sourceKey.value)       { alert('Please select a source meta key.'); return; }
+                if (!destKey.value.trim())  { alert('Please enter a destination meta key.'); return; }
+                offset = 0; done = 0; cOk = 0; cSkip = 0; cErr = 0;
+                ui.style.display      = 'block';
+                doneDiv.style.display = 'none';
+                bar.style.width       = '0%';
+                bar.style.background  = '#2271b1';
+                errList.innerHTML     = '';
+                errWrap.style.display = 'none';
+                startBtn.disabled     = true;
+                startAllBtn.disabled  = true;
+                runBatch(overrideAll);
+            }
+
+            startBtn.addEventListener('click',    function(){ startImport(false); });
+            startAllBtn.addEventListener('click',  function(){ startImport(true);  });
+            againBtn.addEventListener('click', function() {
+                doneDiv.style.display = 'none';
+                startImport( override.checked );
+            });
+        })();
+        </script>
+        <?php
+    }
+
+    // -------------------------------------------------------------------------
+    // AJAX: process one photo import batch
+    // -------------------------------------------------------------------------
+
+    public function handle_photo_batch(): void {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_send_json_error( 'Insufficient permissions.' );
+        }
+        if ( ! wp_verify_nonce( sanitize_text_field( $_POST['nonce'] ?? '' ), 'kpt_photo_import' ) ) {
+            wp_send_json_error( 'Invalid nonce.' );
+        }
+
+        global $wpdb;
+
+        $source_key = sanitize_key( $_POST['source_key'] ?? '' );
+        $dest_key   = sanitize_key( $_POST['dest_key']   ?? 'profile_photo' );
+        $count_only = ( ( $_POST['count_only'] ?? '0' ) === '1' );
+        $offset     = absint( $_POST['offset'] ?? 0 );
+        $batch_size = min( absint( $_POST['batch'] ?? 10 ), 20 );
+        $override   = ( ( $_POST['override'] ?? '0' ) === '1' );
+
+        if ( $source_key === '' ) {
+            wp_send_json_error( 'No source meta key provided.' );
+        }
+        if ( $dest_key === '' ) {
+            wp_send_json_error( 'No destination meta key provided.' );
+        }
+
+        // Total users that have a non-empty value for the source key
+        $total = (int) $wpdb->get_var( $wpdb->prepare(
+            "SELECT COUNT(DISTINCT user_id)
+             FROM {$wpdb->usermeta}
+             WHERE meta_key = %s
+               AND meta_value != ''",
+            $source_key
+        ) );
+
+        if ( $count_only ) {
+            $already_done = (int) $wpdb->get_var( $wpdb->prepare(
+                "SELECT COUNT(DISTINCT user_id)
+                 FROM {$wpdb->usermeta}
+                 WHERE meta_key = %s
+                   AND meta_value != ''",
+                $dest_key
+            ) );
+            wp_send_json_success( [
+                'total'        => $total,
+                'already_done' => $already_done,
+            ] );
+        }
+
+        // Fetch the current batch of users ordered deterministically
+        $rows = $wpdb->get_results( $wpdb->prepare(
+            "SELECT um.user_id, um.meta_value AS img_url
+             FROM {$wpdb->usermeta} um
+             WHERE um.meta_key = %s
+               AND um.meta_value != ''
+             ORDER BY um.user_id ASC
+             LIMIT %d OFFSET %d",
+            $source_key, $batch_size, $offset
+        ) );
+
+        $imported = 0;
+        $skipped  = 0;
+        $errors   = [];
+
+        // Ensure WP image helpers are available in an AJAX context
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+
+        $upload_info = wp_upload_dir();
+        $photo_base  = trailingslashit( $upload_info['basedir'] ) . 'user-photos';
+        $photo_url   = trailingslashit( $upload_info['baseurl'] ) . 'user-photos';
+
+        foreach ( $rows as $row ) {
+            $user_id = (int) $row->user_id;
+            $url     = trim( $row->img_url );
+
+            if ( $url === '' ) {
+                $skipped++;
+                continue;
+            }
+
+            // Skip if the destination meta already has a value and override is off
+            if ( ! $override ) {
+                $existing_val = get_user_meta( $user_id, $dest_key, true );
+                if ( $existing_val !== '' && $existing_val !== false ) {
+                    $skipped++;
+                    continue;
+                }
+            }
+
+            // Download the remote image
+            $response = wp_remote_get( $url, [
+                'timeout'   => 15,
+                'sslverify' => false,
+            ] );
+
+            if ( is_wp_error( $response ) ) {
+                $errors[] = "User {$user_id}: " . $response->get_error_message();
+                continue;
+            }
+
+            $http_code = wp_remote_retrieve_response_code( $response );
+            if ( $http_code !== 200 ) {
+                $errors[] = "User {$user_id}: HTTP {$http_code} — " . esc_url( $url );
+                continue;
+            }
+
+            $body = wp_remote_retrieve_body( $response );
+            if ( empty( $body ) ) {
+                $errors[] = "User {$user_id}: empty response body";
+                continue;
+            }
+
+            // Determine file extension: Content-Type header takes priority over URL path
+            $ct       = wp_remote_retrieve_header( $response, 'content-type' );
+            $path_ext = strtolower( pathinfo( parse_url( $url, PHP_URL_PATH ), PATHINFO_EXTENSION ) );
+            $ext      = 'jpg';
+            if      ( str_contains( $ct, 'jpeg' ) ) { $ext = 'jpg'; }
+            elseif  ( str_contains( $ct, 'png' ) )  { $ext = 'png'; }
+            elseif  ( str_contains( $ct, 'gif' ) )  { $ext = 'gif'; }
+            elseif  ( str_contains( $ct, 'webp' ) ) { $ext = 'webp'; }
+            elseif  ( in_array( $path_ext, [ 'jpg', 'jpeg', 'png', 'gif', 'webp' ], true ) ) {
+                $ext = ( $path_ext === 'jpeg' ) ? 'jpg' : $path_ext;
+            }
+
+            // Build per-user storage directory
+            $user_dir = trailingslashit( $photo_base ) . $user_id;
+
+            if ( ! is_dir( $user_dir ) && ! wp_mkdir_p( $user_dir ) ) {
+                $errors[] = "User {$user_id}: could not create directory {$user_dir}";
+                continue;
+            }
+
+            $filename  = 'profile_photo.' . $ext;
+            $dest_path = trailingslashit( $user_dir ) . $filename;
+            $dest_url  = trailingslashit( $photo_url ) . $user_id . '/' . $filename;
+
+            // Write file to disk
+            if ( file_put_contents( $dest_path, $body ) === false ) {
+                $errors[] = "User {$user_id}: could not write to {$dest_path}";
+                continue;
+            }
+
+            // Verify the saved file is actually a valid image
+            if ( @getimagesize( $dest_path ) === false ) {
+                @unlink( $dest_path );
+                $errors[] = "User {$user_id}: downloaded file is not a valid image ({$url})";
+                continue;
+            }
+
+            // Persist the local URL to the chosen destination meta key
+            update_user_meta( $user_id, $dest_key, $dest_url );
+
+            // Invalidate WP's user object cache so subsequent requests read fresh meta
+            clean_user_cache( $user_id );
+
+            $imported++;
+        }
+
+        $is_done = ( $offset + $batch_size ) >= $total;
+
+        wp_send_json_success( [
+            'processed' => count( $rows ),
+            'imported'  => $imported,
+            'skipped'   => $skipped,
+            'errors'    => $errors,
+            'done'      => $is_done,
+        ] );
+    }
+
+    /**
+     * Return the public base URL for user photo storage.
+     */
+    private function photo_base_url(): string {
+        $info = wp_upload_dir();
+        return trailingslashit( $info['baseurl'] ) . 'user-photos/';
     }
 }
 
